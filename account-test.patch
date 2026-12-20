@@ -1,0 +1,121 @@
+diff --git a/backend/internal/handler/admin/account_handler.go b/backend/internal/handler/admin/account_handler.go
+index 0700da6..86099e7 100644
+--- a/backend/internal/handler/admin/account_handler.go
++++ b/backend/internal/handler/admin/account_handler.go
+@@ -1276,6 +1276,8 @@ func (h *AccountHandler) Delete(c *gin.Context) {
+ 
+ // TestAccountRequest represents the request body for testing an account
+ type TestAccountRequest struct {
++	Diagnostics     bool   `json:"diagnostics"`
++	ReasoningEffort string `json:"reasoning_effort"`
+ 	ModelID string `json:"model_id"`
+ 	Prompt  string `json:"prompt"`
+ 	Mode    string `json:"mode"`
+@@ -1313,6 +1315,7 @@ func (h *AccountHandler) Test(c *gin.Context) {
+ 	_ = c.ShouldBindJSON(&req)
+ 
+ 	opts := service.AccountTestOptions{
++		ReasoningEffort: req.ReasoningEffort,
+ 		ImageDataURL: req.ImageDataURL,
+ 		AudioDataURL: req.AudioDataURL,
+ 	}
+@@ -1323,7 +1326,7 @@ func (h *AccountHandler) Test(c *gin.Context) {
+ 		return
+ 	}
+ 
+-	if h.rateLimitService != nil {
++	if !req.Diagnostics && h.rateLimitService != nil {
+ 		if _, err := h.rateLimitService.RecoverAccountAfterSuccessfulTest(c.Request.Context(), accountID); err != nil {
+ 			_ = c.Error(err)
+ 		}
+diff --git a/backend/internal/service/account_test_service.go b/backend/internal/service/account_test_service.go
+index e8aed78..61e7eef 100644
+--- a/backend/internal/service/account_test_service.go
++++ b/backend/internal/service/account_test_service.go
+@@ -68,6 +68,7 @@ type TestEvent struct {
+ // AccountTestOptions carries optional media for admin connectivity tests.
+ // ImageDataURL / AudioDataURL are full data URLs (data:<mime>;base64,...).
+ type AccountTestOptions struct {
++	ReasoningEffort string
+ 	ImageDataURL string
+ 	AudioDataURL string
+ }
+@@ -439,7 +440,7 @@ func (s *AccountTestService) TestAccountConnection(c *gin.Context, accountID int
+ 		case APIProtocolAdaptive:
+ 			return s.testCNProviderAdaptiveConnection(c, account, modelID, prompt)
+ 		case APIProtocolResponses:
+-			return s.testOpenAIAccountConnection(c, account, modelID, prompt, normalizeAccountTestMode(mode))
++			return s.testOpenAIAccountConnection(c, account, modelID, prompt, normalizeAccountTestMode(mode), testOpts)
+ 		case APIProtocolChatCompletions:
+ 			return s.testCNProviderChatCompletionsConnection(c, account, modelID, prompt)
+ 		case APIProtocolAnthropic:
+@@ -448,7 +449,7 @@ func (s *AccountTestService) TestAccountConnection(c *gin.Context, accountID int
+ 	}
+ 
+ 	if account.IsOpenAI() {
+-		return s.testOpenAIAccountConnection(c, account, modelID, prompt, normalizeAccountTestMode(mode))
++		return s.testOpenAIAccountConnection(c, account, modelID, prompt, normalizeAccountTestMode(mode), testOpts)
+ 	}
+ 
+ 	if account.IsGemini() {
+@@ -870,7 +871,7 @@ func (s *AccountTestService) testBedrockAccountConnection(c *gin.Context, ctx co
+ }
+ 
+ // testOpenAIAccountConnection tests an OpenAI account's connection
+-func (s *AccountTestService) testOpenAIAccountConnection(c *gin.Context, account *Account, modelID string, prompt string, mode string) error {
++func (s *AccountTestService) testOpenAIAccountConnection(c *gin.Context, account *Account, modelID string, prompt string, mode string, opts ...AccountTestOptions) error {
+ 	ctx := c.Request.Context()
+ 	mode = normalizeAccountTestMode(mode)
+ 
+@@ -966,7 +967,7 @@ func (s *AccountTestService) testOpenAIAccountConnection(c *gin.Context, account
+ 	// A standard Platform API connectivity test must not identify as Codex:
+ 	// an organization can have Responses access without Codex API-key access.
+ 	officialAPIKey := credentialAccount.IsOpenAIApiKey() && isOfficialOpenAIModelsBaseURL(apiURL)
+-	payload := createOpenAITestPayload(upstreamTestModelID, isOAuth)
++	payload := createOpenAIAdminTestPayload(upstreamTestModelID, isOAuth, prompt, firstAccountTestOptions(opts).ReasoningEffort)
+ 	if officialAPIKey {
+ 		delete(payload, "instructions")
+ 	}
+@@ -1052,7 +1053,7 @@ func (s *AccountTestService) testOpenAIAccountConnection(c *gin.Context, account
+ 				return s.sendErrorAndEnd(c, fmt.Sprintf("Agent Identity task recovery failed: %s", err.Error()))
+ 			}
+ 			c.Request = c.Request.WithContext(markAgentIdentityTaskRecoveryTried(ctx))
+-			return s.testOpenAIAccountConnection(c, account, modelID, prompt, mode)
++			return s.testOpenAIAccountConnection(c, account, modelID, prompt, mode, opts...)
+ 		}
+ 		if resp.StatusCode == http.StatusTooManyRequests {
+ 			s.reconcileOpenAI429State(ctx, account, resp.Header, body)
+@@ -2862,6 +2863,13 @@ func (s *AccountTestService) processGeminiStream(c *gin.Context, body io.Reader)
+ 
+ // createOpenAITestPayload creates a test payload for OpenAI Responses API
+ func createOpenAITestPayload(modelID string, isOAuth bool) map[string]any {
++	return createOpenAIAdminTestPayload(modelID, isOAuth, "", "")
++}
++
++func createOpenAIAdminTestPayload(modelID string, isOAuth bool, prompt, effort string) map[string]any {
++	if strings.TrimSpace(prompt) == "" {
++		prompt = "hi"
++	}
+ 	payload := map[string]any{
+ 		"model": modelID,
+ 		"input": []map[string]any{
+@@ -2870,7 +2878,7 @@ func createOpenAITestPayload(modelID string, isOAuth bool) map[string]any {
+ 				"content": []map[string]any{
+ 					{
+ 						"type": "input_text",
+-						"text": "hi",
++						"text": prompt,
+ 					},
+ 				},
+ 			},
+@@ -2878,6 +2886,10 @@ func createOpenAITestPayload(modelID string, isOAuth bool) map[string]any {
+ 		"stream": true,
+ 	}
+ 
++	if effort != "" {
++		payload["reasoning"] = map[string]string{"effort": effort}
++	}
++
+ 	// OAuth accounts using ChatGPT internal API require store: false
+ 	if isOAuth {
+ 		payload["store"] = false
